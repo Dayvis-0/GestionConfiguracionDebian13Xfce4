@@ -18,6 +18,14 @@ Script en Python para guardar y restaurar configuraciones de XFCE en Linux.
 
 ## Uso
 
+Comando recomendado (como módulo):
+
+```bash
+python3 -m xfce_config_manager
+```
+
+También funciona el wrapper de compatibilidad:
+
 ```bash
 python3 xfce_config_manager.py
 ```
@@ -31,7 +39,7 @@ O, si tiene permisos de ejecución:
 Modo de simulación (no modifica archivos de configuración del sistema):
 
 ```bash
-python3 xfce_config_manager.py --dry-run
+python3 -m xfce_config_manager --dry-run
 ```
 
 ## Opciones del menú
@@ -66,10 +74,16 @@ python3 xfce_config_manager.py --dry-run
 
 ```text
 .
-├── xfce_config_manager.py   # Script principal
-├── README.md                # Este archivo
-├── current_config/          # Configuraciones guardadas (puede contener xfce4, xfce4_1, ...)
-└── backups/                 # Respaldos fechados (backup_YYYY-MM-DD_HH-MM-SS/)
+├── xfce_config_manager/      # Paquete principal
+│   ├── __init__.py
+│   ├── __main__.py           # Entrada para `python3 -m xfce_config_manager`
+│   ├── cli.py                # CLI (argparse/menú)
+│   └── manager.py            # Lógica principal (XFCEConfigManager)
+├── xfce_config_manager.py    # Wrapper de compatibilidad
+├── tests/                    # Pruebas unitarias
+├── README.md                 # Este archivo
+├── current_config/           # Configuraciones guardadas (puede contener xfce4, xfce4_1, ...)
+└── backups/                  # Respaldos fechados (backup_YYYY-MM-DD_HH-MM-SS/)
 ```
 
 Notas:

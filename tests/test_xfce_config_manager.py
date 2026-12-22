@@ -9,6 +9,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import xfce_config_manager
+import xfce_config_manager.manager
 
 
 class GetNextConfigFolderTests(unittest.TestCase):
@@ -88,12 +89,12 @@ class SafeApplyConfigTests(unittest.TestCase):
                 calls.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 1)
 
-            original_run = xfce_config_manager.subprocess.run
-            xfce_config_manager.subprocess.run = fake_run
+            original_run = xfce_config_manager.manager.subprocess.run
+            xfce_config_manager.manager.subprocess.run = fake_run
             try:
                 result = mgr._safe_apply_xfce_config(source)
             finally:
-                xfce_config_manager.subprocess.run = original_run
+                xfce_config_manager.manager.subprocess.run = original_run
 
             self.assertTrue(result)
             self.assertEqual(
