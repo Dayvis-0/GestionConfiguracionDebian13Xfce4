@@ -17,6 +17,12 @@ class XFCEConfigManager:
     def __init__(self):
         self.xfce_config_path = Path.home() / ".config" / "xfce4"
         self.gtk_css_path = Path.home() / ".config" / "gtk-3.0" / "gtk.css"
+        self.user_asset_dirs = [
+            ("themes", Path.home() / ".themes"),
+            ("icons", Path.home() / ".icons"),
+            ("local_share_icons", Path.home() / ".local" / "share" / "icons"),
+            ("local_share_fonts", Path.home() / ".local" / "share" / "fonts"),
+        ]
 
         base_dir = Path(__file__).resolve().parent.parent
         self.backup_dir = base_dir / "backups"
@@ -65,6 +71,48 @@ class XFCEConfigManager:
             return
         if temp_path.exists():
             shutil.rmtree(temp_path, ignore_errors=True)
+
+    def _copy_user_assets_to_target(self, target_path):
+        """Copia directorios de assets del usuario al destino si existen."""
+        for stored_name, system_path in self.user_asset_dirs:
+            if system_path.exists() and system_path.is_dir():
+                shutil.copytree(system_path, target_path / stored_name)
+
+    def _restore_user_assets_from_source(self, source_path, temp_backup_dir, backed_up_assets):
+        """Restaura assets del usuario (merge/copy-over) con respaldo para rollback."""
+        for stored_name, system_path in self.user_asset_dirs:
+            asset_source = source_path / stored_name
+            if not (asset_source.exists() and asset_source.is_dir()):
+                continue
+
+            backup_dest = None
+            if system_path.exists() and system_path.is_dir():
+                backup_dest = temp_backup_dir / stored_name
+                shutil.copytree(system_path, backup_dest)
+            backed_up_assets[stored_name] = {
+                "backup": backup_dest,
+                "dest": system_path,
+            }
+
+            system_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(asset_source, system_path, dirs_exist_ok=True)
+            print(f"📦 Asset restaurado (merge): {stored_name}")
+
+    def _rollback_user_assets(self, backed_up_assets):
+        """Restaura assets respaldados tras un fallo (best-effort)."""
+        errors = []
+        for stored_name, info in backed_up_assets.items():
+            backup_path = info["backup"]
+            dest_path = info["dest"]
+            try:
+                if backup_path and backup_path.exists():
+                    if dest_path.exists():
+                        shutil.rmtree(dest_path)
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(backup_path, dest_path)
+            except Exception as e:
+                errors.append(f"{stored_name}: {e}")
+        return errors
 
     def _is_xfconfd_running(self, user):
         """Comprueba si xfconfd sigue en ejecución para el usuario indicado."""
@@ -129,6 +177,7 @@ class XFCEConfigManager:
         temp_backup_dir = None
         backed_up_xfce = None
         backed_up_gtk = None
+        backed_up_assets = {}
         preserve_temp_backup = False
 
         try:
@@ -157,6 +206,9 @@ class XFCEConfigManager:
                 self.gtk_css_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source_gtk, self.gtk_css_path)
                 print("🎨 Estilos GTK (gtk.css) aplicados correctamente.")
+
+            # Restaurar assets de usuario (merge/copy-over, sin borrar extras)
+            self._restore_user_assets_from_source(source_path, temp_backup_dir, backed_up_assets)
 
             print("✅ Configuración restaurada a tu usuario.")
 
@@ -189,6 +241,8 @@ class XFCEConfigManager:
             except Exception as rollback_error:
                 rollback_errors.append(f"gtk.css: {rollback_error}")
 
+            rollback_errors.extend(self._rollback_user_assets(backed_up_assets))
+
             if rollback_errors:
                 preserve_temp_backup = True
                 print("❌ No se pudo completar el rollback automáticamente:")
@@ -197,7 +251,7 @@ class XFCEConfigManager:
                 if temp_backup_dir and temp_backup_dir.exists():
                     print(f"⚠️  Respaldo temporal conservado en: {temp_backup_dir}")
             else:
-                if backed_up_xfce or backed_up_gtk:
+                if backed_up_xfce or backed_up_gtk or backed_up_assets:
                     print("↩️  Se restauró la configuración previa desde el respaldo temporal.")
                 else:
                     print("ℹ️  No había configuración previa que restaurar.")
@@ -243,6 +297,9 @@ class XFCEConfigManager:
             # Copiar gtk.css si existe
             if self.gtk_css_path.exists():
                 shutil.copy2(self.gtk_css_path, target_path / "gtk.css")
+
+            # Copiar assets de usuario (temas, iconos, fuentes) si existen
+            self._copy_user_assets_to_target(target_path)
 
             size = sum(f.stat().st_size for f in target_path.rglob("*") if f.is_file())
             size_mb = size / (1024 * 1024)
@@ -317,6 +374,9 @@ class XFCEConfigManager:
 
             if self.gtk_css_path.exists():
                 shutil.copy2(self.gtk_css_path, backup_path / "gtk.css")
+
+            # Copiar assets de usuario (temas, iconos, fuentes) si existen
+            self._copy_user_assets_to_target(backup_path)
 
             size = sum(f.stat().st_size for f in backup_path.rglob("*") if f.is_file())
             size_mb = size / (1024 * 1024)
@@ -432,6 +492,10 @@ class XFCEConfigManager:
         print(f"Directorio de respaldos: {self.backup_dir}")
         print(f"Existe configuración XFCE: {'sí' if self.xfce_config_path.exists() else 'no'}")
         print(f"Existe gtk.css: {'sí' if self.gtk_css_path.exists() else 'no'}")
+        print("Assets de usuario (se copian si existen):")
+        for stored_name, system_path in self.user_asset_dirs:
+            exists = system_path.exists() and system_path.is_dir()
+            print(f"  - {stored_name}: {system_path} ({'sí' if exists else 'no'})")
 
         saved_count = (
             len(

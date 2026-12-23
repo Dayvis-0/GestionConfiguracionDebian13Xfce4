@@ -10,6 +10,7 @@ Script en Python para guardar y restaurar configuraciones de XFCE en Linux.
 - Restaura configuraciones guardadas o respaldos fechados.
 - Incluye confirmaciones antes de acciones que modifican archivos.
 - Al restaurar, intenta aplicar la configuración de forma segura (respaldo temporal y rollback si falla la copia).
+- También guarda/restaura assets de apariencia del usuario (temas, iconos y fuentes) cuando existen.
 
 ## Requisitos
 
@@ -62,12 +63,18 @@ python3 -m xfce_config_manager --dry-run
 
 - Siempre copia la carpeta `~/.config/xfce4`.
 - Si existe `~/.config/gtk-3.0/gtk.css`, también lo copia.
+- Si existen, también copia estos directorios de assets del usuario:
+  - `~/.themes` → `themes/`
+  - `~/.icons` → `icons/`
+  - `~/.local/share/icons` → `local_share_icons/`
+  - `~/.local/share/fonts` → `local_share_fonts/`
 - Al restaurar:
   - valida que la carpeta seleccionada contenga `xfce4/`;
   - muestra en la confirmación las rutas exactas de origen y destino;
   - detiene `xfconfd` de forma controlada (SIGTERM y, si no responde, SIGKILL) antes de aplicar cambios;
   - hace un respaldo temporal de la configuración actual para intentar rollback si algo falla;
-  - copia `xfce4` y, si está presente en el respaldo seleccionado, también `gtk.css`;
+  - copia `xfce4` y, si está presente en el respaldo seleccionado, también `gtk.css` (comportamiento existente);
+  - restaura los assets de usuario presentes en el respaldo haciendo **merge/copy-over** (`copytree(..., dirs_exist_ok=True)`), creando directorios padre si hace falta y **sin borrar** archivos existentes no relacionados en el destino;
   - reinicia el panel con `xfce4-panel -r`.
 
 ## Estructura del proyecto
@@ -99,6 +106,6 @@ python3 -m unittest discover -s tests -v
 
 ## Notas importantes
 
-- El script modifica archivos dentro de `~/.config/`.
+- El script modifica archivos dentro de `~/.config/` y, al restaurar assets, también puede escribir en `~/.themes`, `~/.icons` y `~/.local/share/` (iconos/fuentes).
 - Después de restaurar, puede ser necesario cerrar sesión o reiniciar XFCE para que todos los cambios se vean por completo.
-- Los respaldos y configuraciones guardadas contienen preferencias de XFCE, no archivos personales.
+- Los respaldos y configuraciones guardadas contienen preferencias de XFCE y assets de apariencia del usuario (temas/iconos/fuentes) cuando existen.
