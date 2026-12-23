@@ -2,7 +2,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -315,6 +317,161 @@ class RestoreUserAssetsTests(unittest.TestCase):
 
             self.assertFalse(result)
             self.assertFalse(target_themes.exists())
+
+
+class AssetsGuideTests(unittest.TestCase):
+    def _write_xfconf(self, base_xfce, channel, properties):
+        channel_dir = base_xfce / "xfconf" / "xfce-perchannel-xml"
+        channel_dir.mkdir(parents=True, exist_ok=True)
+        root = ET.Element("channel", {"name": channel, "version": "1.0"})
+        nodes = {(): root}
+        for parts, value in properties:
+            for i in range(len(parts)):
+                key = tuple(parts[: i + 1])
+                if key not in nodes:
+                    parent = nodes[key[:-1]]
+                    node = ET.SubElement(parent, "property", {"name": parts[i], "type": "empty"})
+                    nodes[key] = node
+            node = nodes[tuple(parts)]
+            node.attrib["type"] = "string"
+            node.attrib["value"] = value
+        tree = ET.ElementTree(root)
+        tree.write(channel_dir / f"{channel}.xml", encoding="utf-8", xml_declaration=True)
+
+    def test_generate_assets_guide_writes_markdown_with_detected_items(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            xfce = home / ".config" / "xfce4"
+            gtk = home / ".config" / "gtk-3.0" / "gtk.css"
+            gtk.parent.mkdir(parents=True, exist_ok=True)
+            gtk.write_text("/* gtk css */", encoding="utf-8")
+
+            self._write_xfconf(
+                xfce,
+                "xsettings",
+                [
+                    (["Net", "ThemeName"], "Adwaita-dark"),
+                    (["Net", "IconThemeName"], "MoreWaita"),
+                    (["Gtk", "CursorThemeName"], "Breeze"),
+                    (["Gtk", "CursorThemeSize"], "24"),
+                    (["Gtk", "FontName"], "Noto Sans 10"),
+                    (["Gtk", "MonospaceFontName"], "IosevkaTerm Nerd Font 11"),
+                ],
+            )
+            self._write_xfconf(xfce, "xfwm4", [(["general", "theme"], "Adwaita-dark")])
+
+            themes_dir = home / ".themes" / "MyTheme"
+            themes_dir.mkdir(parents=True)
+            (themes_dir / "index.theme").write_text("[Theme]\nName=MyTheme\n", encoding="utf-8")
+
+            icons_dir = home / ".icons" / "MoreWaita"
+            icons_dir.mkdir(parents=True)
+            (icons_dir / "index.theme").write_text(
+                "[Icon Theme]\nName=MoreWaita\nComment=See https://github.com/somepaulo/MoreWaita\n",
+                encoding="utf-8",
+            )
+
+            local_icons = home / ".local" / "share" / "icons" / "hicolor"
+            local_icons.mkdir(parents=True)
+
+            fonts_dir = home / ".local" / "share" / "fonts"
+            fonts_dir.mkdir(parents=True)
+            (fonts_dir / "IosevkaTermNerdFont-Regular.ttf").write_text("font1", encoding="utf-8")
+            (fonts_dir / "IosevkaTermNerdFont-Bold.ttf").write_text("font2", encoding="utf-8")
+            (fonts_dir / "README.md").write_text(
+                "Downloaded from https://github.com/ryanoasis/nerd-fonts/releases\nUpstream: https://github.com/be5invis/Iosevka\n",
+                encoding="utf-8",
+            )
+
+            base_dir = tmp_path / "project"
+            base_dir.mkdir()
+
+            mgr = xfce_config_manager.XFCEConfigManager()
+            mgr.base_dir = base_dir
+            mgr.xfce_config_path = xfce
+            mgr.gtk_css_path = gtk
+            mgr.user_asset_dirs = [
+                ("themes", home / ".themes"),
+                ("icons", home / ".icons"),
+                ("local_share_icons", home / ".local" / "share" / "icons"),
+                ("local_share_fonts", fonts_dir),
+            ]
+
+            guide_path = mgr.generate_assets_guide(interactive=False)
+
+            self.assertEqual(guide_path, base_dir / "GUIA_ASSETS.md")
+            self.assertTrue(guide_path.exists())
+            content = guide_path.read_text(encoding="utf-8")
+
+            self.assertIn("# Guía de instalación y configuración de assets (XFCE)", content)
+            self.assertIn("Adwaita-dark", content)
+            self.assertIn("MoreWaita", content)
+            self.assertIn("IosevkaTerm Nerd Font 11", content)
+            self.assertIn("`/general/theme`", content)
+            self.assertIn(str(gtk), content)
+            self.assertIn("Estado: existe", content)
+            self.assertIn("## Temas GTK instalados (`~/.themes`)", content)
+            self.assertIn("MyTheme", content)
+            self.assertIn("## Temas de iconos instalados (`~/.icons`)", content)
+            self.assertIn("https://github.com/somepaulo/MoreWaita", content)
+            self.assertIn("## Iconos en `~/.local/share/icons` (resumen)", content)
+            self.assertIn("hicolor/", content)
+            self.assertIn("## Fuentes en `~/.local/share/fonts` (resumen)", content)
+            self.assertIn("IosevkaTermNerdFont (2 archivos)", content)
+            self.assertIn("https://github.com/ryanoasis/nerd-fonts/releases", content)
+            self.assertIn("fc-cache -fv", content)
+            self.assertIn("## Cómo aplicar", content)
+            self.assertIn("no copia binarios pesados", content.lower())
+
+    def test_generate_assets_guide_cancelled_when_interactive_declined(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            base_dir = tmp_path / "project"
+            base_dir.mkdir()
+
+            mgr = xfce_config_manager.XFCEConfigManager()
+            mgr.base_dir = base_dir
+            mgr.xfce_config_path = tmp_path / "missing-xfce4"
+            mgr.gtk_css_path = tmp_path / "missing-gtk.css"
+            mgr.user_asset_dirs = [
+                ("themes", tmp_path / "home" / ".themes"),
+                ("icons", tmp_path / "home" / ".icons"),
+                ("local_share_icons", tmp_path / "home" / ".local" / "share" / "icons"),
+                ("local_share_fonts", tmp_path / "home" / ".local" / "share" / "fonts"),
+            ]
+
+            with mock.patch("builtins.input", return_value="n"):
+                result = mgr.generate_assets_guide(interactive=True)
+
+            self.assertIsNone(result)
+            self.assertFalse((base_dir / "GUIA_ASSETS.md").exists())
+
+    def test_generate_assets_guide_handles_missing_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            base_dir = tmp_path / "project"
+            base_dir.mkdir()
+
+            mgr = xfce_config_manager.XFCEConfigManager()
+            mgr.base_dir = base_dir
+            mgr.xfce_config_path = tmp_path / "home" / ".config" / "xfce4"
+            mgr.gtk_css_path = tmp_path / "home" / ".config" / "gtk-3.0" / "gtk.css"
+            mgr.user_asset_dirs = [
+                ("themes", tmp_path / "home" / ".themes"),
+                ("icons", tmp_path / "home" / ".icons"),
+                ("local_share_icons", tmp_path / "home" / ".local" / "share" / "icons"),
+                ("local_share_fonts", tmp_path / "home" / ".local" / "share" / "fonts"),
+            ]
+
+            guide_path = mgr.generate_assets_guide(interactive=False)
+
+            self.assertTrue(guide_path.exists())
+            content = guide_path.read_text(encoding="utf-8")
+            self.assertIn("(no detectado)", content)
+            self.assertIn("Estado: no existe", content)
+            self.assertIn("(directorio `~/.themes` no encontrado)", content)
+            self.assertIn("No se detectó una fuente conocida automáticamente", content)
 
 
 if __name__ == "__main__":

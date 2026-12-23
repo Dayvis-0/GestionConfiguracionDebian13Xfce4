@@ -11,6 +11,7 @@ Script en Python para guardar y restaurar configuraciones de XFCE en Linux.
 - Incluye confirmaciones antes de acciones que modifican archivos.
 - Al restaurar, intenta aplicar la configuración de forma segura (respaldo temporal y rollback si falla la copia).
 - También guarda/restaura assets de apariencia del usuario (temas, iconos y fuentes) cuando existen.
+- Genera una guía Markdown (`GUIA_ASSETS.md`) con assets detectados, fuentes de instalación (best-effort) y pasos para aplicar la configuración, sin copiar binarios pesados al repositorio.
 
 ## Requisitos
 
@@ -57,7 +58,10 @@ python3 -m xfce_config_manager --dry-run
 4. **Crear respaldo por fecha ahora**  
    Crea un respaldo inmediato en `backups/` con nombre `backup_YYYY-MM-DD_HH-MM-SS/`.
 
-5. **Salir**
+5. **Generar guía de instalación/configuración de assets (temas/iconos/fuentes)**  
+   Escanea la configuración/activos actuales del usuario y genera `GUIA_ASSETS.md` en la raíz del proyecto. La guía incluye selecciones de xfconf (tema GTK/iconos/cursor/fuentes/xfwm4), estado de `gtk.css`, temas/iconos/fuentes detectados y pasos de instalación/aplicación (best-effort). No copia binarios pesados.
+
+6. **Salir**
 
 ## Qué guarda y qué restaura
 
@@ -77,6 +81,22 @@ python3 -m xfce_config_manager --dry-run
   - restaura los assets de usuario presentes en el respaldo haciendo **merge/copy-over** (`copytree(..., dirs_exist_ok=True)`), creando directorios padre si hace falta y **sin borrar** archivos existentes no relacionados en el destino;
   - reinicia el panel con `xfce4-panel -r`.
 
+## Guía de assets (sin binarios pesados)
+
+La opción 5 genera `GUIA_ASSETS.md` en la raíz del proyecto (`GestionConfiguracionDebian13Xfce4/GUIA_ASSETS.md`) con:
+
+- selecciones actuales de xfconf (tema GTK, iconos, cursor/tamaño, fuente UI, fuente monoespaciada, tema XFWM4);
+- estado/ruta de `gtk.css`;
+- temas en `~/.themes`, iconos en `~/.icons` y resumen de `~/.local/share/icons`;
+- resumen de fuentes en `~/.local/share/fonts` (por familia/prefijo y conteo, sin listar cada archivo);
+- para cada item detectado: qué es, cómo instalar (best-effort), fuente/URL cuando se detecta y qué configurar en XFCE.
+
+Detecciones automáticas incluidas (best-effort):
+- **MoreWaita**: por nombre de carpeta o README/index.theme que contenga `somepaulo/MoreWaita`.
+- **Iosevka / Nerd Fonts**: por README o nombres de archivos que contengan `ryanoasis/nerd-fonts` o `Iosevka`.
+
+Esta guía es de solo lectura para el sistema (solo escribe el archivo Markdown de salida). No descarga ni copia binarios de temas/iconos/fuentes al repositorio.
+
 ## Estructura del proyecto
 
 ```text
@@ -89,6 +109,7 @@ python3 -m xfce_config_manager --dry-run
 ├── xfce_config_manager.py    # Wrapper de compatibilidad
 ├── tests/                    # Pruebas unitarias
 ├── README.md                 # Este archivo
+├── GUIA_ASSETS.md            # Guía generada (opción 5; no contiene binarios)
 ├── current_config/           # Configuraciones guardadas (puede contener xfce4, xfce4_1, ...)
 └── backups/                  # Respaldos fechados (backup_YYYY-MM-DD_HH-MM-SS/)
 ```

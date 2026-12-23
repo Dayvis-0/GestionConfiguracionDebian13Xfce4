@@ -3,3 +3,7 @@ __pycache__/
 *$py.class
 *.swp
 .DS_Store
+
+# Generated/local runtime data
+current_config/
+backups/

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
@@ -25,6 +26,7 @@ class XFCEConfigManager:
         ]
 
         base_dir = Path(__file__).resolve().parent.parent
+        self.base_dir = base_dir
         self.backup_dir = base_dir / "backups"
         self.current_config_dir = base_dir / "current_config"
 
@@ -434,10 +436,366 @@ class XFCEConfigManager:
             print("Opción no válida.")
         input("Presione Enter para continuar...")
 
+    def _asset_dir(self, stored_name):
+        for name, path in self.user_asset_dirs:
+            if name == stored_name:
+                return path
+        return Path.home() / stored_name
+
+    def _read_xfconf_channel(self, channel_name):
+        """Lee un canal xfconf XML y devuelve un dict {ruta_propiedad: valor}."""
+        channel_path = (
+            self.xfce_config_path / "xfconf" / "xfce-perchannel-xml" / f"{channel_name}.xml"
+        )
+        if not channel_path.exists():
+            return {}
+
+        try:
+            tree = ET.parse(channel_path)
+        except Exception:
+            return {}
+
+        values = {}
+
+        def walk(node, path_parts):
+            for prop in node.findall("property"):
+                name = prop.attrib.get("name")
+                if not name:
+                    continue
+                next_parts = path_parts + [name]
+                prop_type = prop.attrib.get("type")
+                if prop_type and prop_type != "empty":
+                    value = prop.attrib.get("value", "")
+                    values["/" + "/".join(next_parts)] = value
+                walk(prop, next_parts)
+
+        root = tree.getroot()
+        walk(root, [])
+        return values
+
+    def _get_xfconf_selection(self, channel_values, key, default="(no detectado)"):
+        value = channel_values.get(key)
+        if value is None or value == "":
+            return default
+        return value
+
+    def _collect_configured_selections(self):
+        """Obtiene selecciones actuales desde xfconf (si existen)."""
+        xsettings = self._read_xfconf_channel("xsettings")
+        xfwm4 = self._read_xfconf_channel("xfwm4")
+
+        return {
+            "Tema GTK (Net/ThemeName)": self._get_xfconf_selection(xsettings, "/Net/ThemeName"),
+            "Tema de iconos (Net/IconThemeName)": self._get_xfconf_selection(xsettings, "/Net/IconThemeName"),
+            "Tema de cursor (Gtk/CursorThemeName)": self._get_xfconf_selection(xsettings, "/Gtk/CursorThemeName"),
+            "Tamaño de cursor (Gtk/CursorThemeSize)": self._get_xfconf_selection(xsettings, "/Gtk/CursorThemeSize"),
+            "Fuente UI (Gtk/FontName)": self._get_xfconf_selection(xsettings, "/Gtk/FontName"),
+            "Fuente monoespaciada (Gtk/MonospaceFontName)": self._get_xfconf_selection(xsettings, "/Gtk/MonospaceFontName"),
+            "Tema XFWM4 (/general/theme)": self._get_xfconf_selection(xfwm4, "/general/theme"),
+        }
+
+    def _read_small_text(self, path, max_chars=20000):
+        try:
+            if path.is_file() and path.stat().st_size <= 1024 * 1024:
+                return path.read_text(encoding="utf-8", errors="ignore")[:max_chars]
+        except Exception:
+            return ""
+        return ""
+
+    def _detect_dir_source(self, path):
+        """Detecta origen conocido leyendo nombres/README/index.theme."""
+        names_to_check = [
+            "README",
+            "README.md",
+            "readme",
+            "readme.md",
+            "index.theme",
+            "LICENSE",
+            "LICENSE.txt",
+        ]
+        haystack_parts = [path.name.lower()]
+        for name in names_to_check:
+            candidate = path / name
+            text = self._read_small_text(candidate)
+            if text:
+                haystack_parts.append(text.lower())
+        haystack = "\n".join(haystack_parts)
+
+        if "somepaulo/morewaita" in haystack or "morewaita" in haystack:
+            return {
+                "name": "MoreWaita",
+                "source": "https://github.com/somepaulo/MoreWaita",
+                "install": "Clonar el repositorio y copiar/enlazar la carpeta del tema en `~/.local/share/icons/` o `~/.icons/`.",
+                "apply": "Seleccionar el tema de iconos en Configuración de apariencia de XFCE > Iconos (o ajustar `Net/IconThemeName` en xsettings).",
+            }
+
+        return None
+
+    def _detect_font_sources(self, fonts_dir):
+        """Detecta fuentes conocidas en un directorio de fuentes."""
+        detections = []
+        if not fonts_dir.exists() or not fonts_dir.is_dir():
+            return detections
+
+        haystack_parts = []
+        for name in ["README", "README.md", "readme.md", "LICENSE", "LICENSE.txt", "COPYING"]:
+            text = self._read_small_text(fonts_dir / name)
+            if text:
+                haystack_parts.append(text.lower())
+
+        try:
+            file_names = [p.name.lower() for p in fonts_dir.iterdir() if p.is_file()]
+        except Exception:
+            file_names = []
+        haystack_parts.extend(file_names[:200])
+        haystack = "\n".join(haystack_parts)
+
+        if "ryanoasis/nerd-fonts" in haystack or "iosevka" in haystack:
+            detections.append(
+                {
+                    "name": "Iosevka / IosevkaTerm Nerd Font (Nerd Fonts)",
+                    "source": "https://github.com/ryanoasis/nerd-fonts/releases (upstream: https://github.com/be5invis/Iosevka)",
+                    "install": "Descargar el release de Nerd Fonts (IosevkaTerm), descomprimir los archivos `.ttf`/`.otf` en `~/.local/share/fonts/` y ejecutar `fc-cache -fv`.",
+                    "apply": "Seleccionar la fuente en Configuración de apariencia de XFCE > Tipografías (UI y monoespaciada).",
+                }
+            )
+
+        return detections
+
+    def _summarize_directory_entries(self, path, limit=40):
+        """Resume entradas de primer nivel de un directorio."""
+        if not path.exists() or not path.is_dir():
+            return []
+        try:
+            entries = sorted(path.iterdir(), key=lambda p: p.name.lower())
+        except Exception:
+            return []
+        names = [entry.name + ("/" if entry.is_dir() else "") for entry in entries[:limit]]
+        if len(entries) > limit:
+            names.append(f"... ({len(entries) - limit} más)")
+        return names
+
+    def _summarize_fonts(self, fonts_dir, limit=30):
+        """Resume fuentes por prefijo/familia sin listar cada archivo."""
+        if not fonts_dir.exists() or not fonts_dir.is_dir():
+            return {"count": 0, "families": [], "total_files": 0}
+
+        try:
+            files = [p for p in fonts_dir.iterdir() if p.is_file()]
+        except Exception:
+            return {"count": 0, "families": [], "total_files": 0}
+
+        font_files = [
+            p
+            for p in files
+            if p.suffix.lower() in {".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2"}
+        ]
+        families = {}
+        for font in font_files:
+            stem = font.stem
+            family = stem.split("-")[0].split("_")[0].strip() or stem
+            families[family] = families.get(family, 0) + 1
+
+        sorted_families = sorted(families.items(), key=lambda item: (-item[1], item[0].lower()))
+        summary = [f"{name} ({count} archivos)" for name, count in sorted_families[:limit]]
+        if len(sorted_families) > limit:
+            summary.append(f"... ({len(sorted_families) - limit} familias más)")
+        return {"count": len(font_files), "families": summary, "total_files": len(files)}
+
+    def _format_bullet_list(self, items, empty_text="- (ninguno)"):
+        if not items:
+            return [empty_text]
+        return [f"- {item}" for item in items]
+
+    def generate_assets_guide(self, output_path=None, interactive=True):
+        """Genera una guía Markdown de assets/configuración (solo lectura + escritura de guía)."""
+        guide_path = Path(output_path) if output_path else self.base_dir / "GUIA_ASSETS.md"
+
+        if interactive:
+            confirm = input(f"¿Generar guía de assets en {guide_path}? (s/N): ")
+            if confirm.lower() != "s":
+                print("❌ Operación cancelada")
+                return None
+
+        selections = self._collect_configured_selections()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        lines = []
+        lines.append("# Guía de instalación y configuración de assets (XFCE)")
+        lines.append("")
+        lines.append(f"- Generado: {now}")
+        lines.append(f"- Host (usuario): {getpass.getuser()}")
+        lines.append("- Alcance: guía informativa (no instala ni modifica configuración del sistema)")
+        lines.append("")
+        lines.append("## Selecciones actuales detectadas (xfconf)")
+        lines.append("")
+        for label, value in selections.items():
+            lines.append(f"- **{label}**: `{value}`")
+        lines.append("")
+
+        lines.append("## Estado de gtk.css")
+        lines.append("")
+        gtk_status = "existe" if self.gtk_css_path.exists() else "no existe"
+        lines.append(f"- Ruta: `{self.gtk_css_path}`")
+        lines.append(f"- Estado: {gtk_status}")
+        if self.gtk_css_path.exists():
+            try:
+                size = self.gtk_css_path.stat().st_size
+                lines.append(f"- Tamaño: {size} bytes")
+            except Exception:
+                pass
+        lines.append("")
+
+        themes_dir = self._asset_dir("themes")
+        lines.append("## Temas GTK instalados (`~/.themes`)")
+        lines.append("")
+        lines.extend(self._format_bullet_list(self._summarize_directory_entries(themes_dir)))
+        lines.append("")
+        lines.append("### Detalle / instalación / aplicación (temas)")
+        lines.append("")
+        if themes_dir.exists() and themes_dir.is_dir():
+            try:
+                theme_dirs = sorted([p for p in themes_dir.iterdir() if p.is_dir()], key=lambda p: p.name.lower())
+            except Exception:
+                theme_dirs = []
+            if not theme_dirs:
+                lines.append("- (sin temas detectados)")
+            for theme in theme_dirs:
+                source = self._detect_dir_source(theme)
+                lines.append(f"- **{theme.name}**")
+                lines.append("  - Qué es: tema GTK/ventanas (carpeta en `~/.themes`).")
+                if source:
+                    lines.append(f"  - Fuente detectada: {source['source']}")
+                    lines.append(f"  - Cómo instalar: {source['install']}")
+                    lines.append("  - Config a aplicar: Apariencia > Estilo (`Net/ThemeName`) y/o Gestor de ventanas > Tema (`/general/theme` en xfwm4).")
+                else:
+                    lines.append("  - Cómo instalar: copiar la carpeta del tema a `~/.themes/` (o instalar el paquete del sistema que lo provea).")
+                    lines.append("  - Fuente: (no detectada automáticamente)")
+                    lines.append("  - Config a aplicar: Apariencia > Estilo (`Net/ThemeName`) y/o Gestor de ventanas > Tema (`/general/theme` en xfwm4).")
+        else:
+            lines.append("- (directorio `~/.themes` no encontrado)")
+        lines.append("")
+
+        icons_dir = self._asset_dir("icons")
+        lines.append("## Temas de iconos instalados (`~/.icons`)")
+        lines.append("")
+        lines.extend(self._format_bullet_list(self._summarize_directory_entries(icons_dir)))
+        lines.append("")
+        lines.append("### Detalle / instalación / aplicación (iconos en `~/.icons`)")
+        lines.append("")
+        if icons_dir.exists() and icons_dir.is_dir():
+            try:
+                icon_dirs = sorted([p for p in icons_dir.iterdir() if p.is_dir()], key=lambda p: p.name.lower())
+            except Exception:
+                icon_dirs = []
+            if not icon_dirs:
+                lines.append("- (sin temas de iconos detectados)")
+            for icon_theme in icon_dirs:
+                source = self._detect_dir_source(icon_theme)
+                lines.append(f"- **{icon_theme.name}**")
+                lines.append("  - Qué es: tema de iconos (carpeta en `~/.icons`).")
+                if source:
+                    lines.append(f"  - Fuente detectada: {source['source']}")
+                    lines.append(f"  - Cómo instalar: {source['install']}")
+                    lines.append(f"  - Config a aplicar: {source['apply']}")
+                else:
+                    lines.append("  - Cómo instalar: copiar la carpeta del tema a `~/.icons/` o `~/.local/share/icons/`.")
+                    lines.append("  - Fuente: (no detectada automáticamente)")
+                    lines.append("  - Config a aplicar: Apariencia > Iconos (`Net/IconThemeName`).")
+        else:
+            lines.append("- (directorio `~/.icons` no encontrado)")
+        lines.append("")
+
+        local_icons_dir = self._asset_dir("local_share_icons")
+        lines.append("## Iconos en `~/.local/share/icons` (resumen)")
+        lines.append("")
+        lines.extend(self._format_bullet_list(self._summarize_directory_entries(local_icons_dir)))
+        lines.append("")
+        if local_icons_dir.exists() and local_icons_dir.is_dir():
+            try:
+                local_icon_dirs = sorted([p for p in local_icons_dir.iterdir() if p.is_dir()], key=lambda p: p.name.lower())
+            except Exception:
+                local_icon_dirs = []
+            if local_icon_dirs:
+                lines.append("### Detalle (iconos locales)")
+                lines.append("")
+                for icon_theme in local_icon_dirs:
+                    source = self._detect_dir_source(icon_theme)
+                    lines.append(f"- **{icon_theme.name}**")
+                    lines.append("  - Qué es: tema/carpeta de iconos en `~/.local/share/icons`.")
+                    if source:
+                        lines.append(f"  - Fuente detectada: {source['source']}")
+                        lines.append(f"  - Cómo instalar: {source['install']}")
+                        lines.append(f"  - Config a aplicar: {source['apply']}")
+                    else:
+                        lines.append("  - Cómo instalar: copiar la carpeta a `~/.local/share/icons/`.")
+                        lines.append("  - Fuente: (no detectada automáticamente)")
+                        lines.append("  - Config a aplicar: Apariencia > Iconos (`Net/IconThemeName`).")
+                lines.append("")
+
+        fonts_dir = self._asset_dir("local_share_fonts")
+        lines.append("## Fuentes en `~/.local/share/fonts` (resumen)")
+        lines.append("")
+        font_summary = self._summarize_fonts(fonts_dir)
+        lines.append(f"- Total archivos de fuente detectados: {font_summary.get('count', 0)}")
+        lines.append(f"- Total de archivos en el directorio: {font_summary.get('total_files', 0)}")
+        lines.append("")
+        lines.append("### Familias/prefijos detectados")
+        lines.append("")
+        lines.extend(self._format_bullet_list(font_summary.get("families", [])))
+        lines.append("")
+
+        font_sources = self._detect_font_sources(fonts_dir)
+        lines.append("### Detalle / instalación / aplicación (fuentes)")
+        lines.append("")
+        if font_sources:
+            for src in font_sources:
+                lines.append(f"- **{src['name']}**")
+                lines.append("  - Qué es: familia de fuentes detectada en `~/.local/share/fonts`.")
+                lines.append(f"  - Fuente detectada: {src['source']}")
+                lines.append(f"  - Cómo instalar: {src['install']}")
+                lines.append(f"  - Config a aplicar: {src['apply']}")
+        else:
+            lines.append("- No se detectó una fuente conocida automáticamente (Iosevka/Nerd Fonts) por README/nombres.")
+            lines.append("- Qué es: fuentes locales del usuario (`~/.local/share/fonts`).")
+            lines.append("- Cómo instalar: copiar archivos `.ttf`/`.otf` a `~/.local/share/fonts/` y ejecutar `fc-cache -fv`.")
+            lines.append("- Fuente: (no detectada automáticamente)")
+            lines.append("- Config a aplicar: Apariencia > Tipografías (UI y monoespaciada).")
+        lines.append("")
+
+        lines.append("## Cómo aplicar")
+        lines.append("")
+        lines.append("1. Instalar/copiar los assets necesarios (temas en `~/.themes`, iconos en `~/.icons` o `~/.local/share/icons`, fuentes en `~/.local/share/fonts`).")
+        lines.append("2. Si instalaste fuentes nuevas, ejecutar `fc-cache -fv`.")
+        lines.append("3. Aplicar la configuración de XFCE con este script (opciones de restauración) o manualmente en Configuración de XFCE:")
+        lines.append("   - Apariencia > Estilo (tema GTK)")
+        lines.append("   - Apariencia > Iconos")
+        lines.append("   - Apariencia > Tipografías (UI y monoespaciada)")
+        lines.append("   - Gestor de ventanas > Tema (XFWM4)")
+        lines.append("   - Ratón y panel táctil > Tema de cursor / tamaño")
+        lines.append("4. Si restaurás con este script, puede ser necesario cerrar sesión o reiniciar XFCE para ver todos los cambios.")
+        lines.append("")
+        lines.append("## Nota")
+        lines.append("")
+        lines.append("Esta guía no copia binarios pesados al repositorio. Sirve como referencia para reinstalar/configurar los assets.")
+        lines.append("")
+
+        content = "\n".join(lines)
+        guide_path = Path(guide_path)
+        guide_path.parent.mkdir(parents=True, exist_ok=True)
+        guide_path.write_text(content, encoding="utf-8")
+
+        print(f"✅ Guía de assets generada en: {guide_path}")
+        return guide_path
+
     def show_menu(self):
         """Muestra el menú principal"""
         self.create_directories()
+        first = True
         while True:
+            if not first:
+                os.system("clear")
+            first = False
             print("\n" + "=" * 50)
             print("🎬 XFCE CONFIGURATION MANAGER - 🐧 Linux")
             print("=" * 50)
@@ -461,11 +819,12 @@ class XFCEConfigManager:
             print("  2. Restaurar una configuración guardada (current_config/)")
             print("  3. Restaurar un respaldo por fecha (backups/)")
             print("  4. Crear respaldo por fecha ahora")
-            print("  5. Salir")
+            print("  5. Generar guía de instalación/configuración de assets (temas/iconos/fuentes)")
+            print("  6. Salir")
             print("=" * 50)
 
             try:
-                opc = input("Selecciona opción (1-5): ").strip()
+                opc = input("Selecciona opción (1-6): ").strip()
                 if opc == "1":
                     self.save_current_config()
                 elif opc == "2":
@@ -480,10 +839,14 @@ class XFCEConfigManager:
                         print("❌ Operación cancelada")
                     input("\nPresione Enter para continuar...")
                 elif opc == "5":
+                    self.generate_assets_guide()
+                    input("\nPresione Enter para continuar...")
+                elif opc == "6":
                     print("\n¡Hasta luego!")
                     break
                 else:
                     print("⚠️ Opción no válida.")
+                    input("Presione Enter para continuar...")
             except KeyboardInterrupt:
                 print("\nOperación cancelada por el usuario.")
                 break
@@ -525,8 +888,10 @@ class XFCEConfigManager:
         print("  2. Restaurar una configuración guardada (current_config/)")
         print("  3. Restaurar un respaldo por fecha (backups/)")
         print("  4. Crear respaldo por fecha ahora")
-        print("  5. Salir")
-        print("\nNo se realizaron cambios.")
+        print("  5. Generar guía de instalación/configuración de assets (temas/iconos/fuentes)")
+        print("  6. Salir")
+        print(f"\nGuía de assets (salida): {self.base_dir / 'GUIA_ASSETS.md'}")
+        print("No se realizaron cambios.")
 
     def run(self, dry_run=False):
         """Ejecuta el programa"""
