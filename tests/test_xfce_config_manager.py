@@ -264,6 +264,58 @@ class RestoreUserAssetsTests(unittest.TestCase):
             )
             self.assertFalse((target_root / ".icons").exists())
 
+    def test_restore_removes_new_asset_dir_when_copy_fails_midway(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            source = tmp_path / "source"
+            source_xfce = source / "xfce4" / "xfconf"
+            source_xfce.mkdir(parents=True)
+            (source_xfce / "xfce4-panel.xml").write_text("new", encoding="utf-8")
+            source_themes = source / "themes" / "MyTheme"
+            source_themes.mkdir(parents=True)
+            (source_themes / "index.theme").write_text("new-theme", encoding="utf-8")
+
+            target_root = tmp_path / "home"
+            target_xfce = target_root / ".config" / "xfce4"
+            target_xfce.mkdir(parents=True)
+            target_themes = target_root / ".themes"
+
+            mgr = xfce_config_manager.XFCEConfigManager()
+            mgr.xfce_config_path = target_xfce
+            mgr.gtk_css_path = target_root / ".config" / "gtk-3.0" / "gtk.css"
+            mgr.user_asset_dirs = [
+                ("themes", target_themes),
+                ("icons", target_root / ".icons"),
+                ("local_share_icons", target_root / ".local" / "share" / "icons"),
+                ("local_share_fonts", target_root / ".local" / "share" / "fonts"),
+            ]
+
+            def fake_run(cmd, *args, **kwargs):
+                return subprocess.CompletedProcess(cmd, 1)
+
+            real_copytree = xfce_config_manager.manager.shutil.copytree
+
+            def flaky_copytree(src, dst, *args, **kwargs):
+                if Path(dst) == target_themes and kwargs.get("dirs_exist_ok"):
+                    Path(dst).mkdir(parents=True, exist_ok=True)
+                    (Path(dst) / "partial.txt").write_text("partial", encoding="utf-8")
+                    raise OSError("simulated copy failure")
+                return real_copytree(src, dst, *args, **kwargs)
+
+            original_run = xfce_config_manager.manager.subprocess.run
+            original_copytree = xfce_config_manager.manager.shutil.copytree
+            xfce_config_manager.manager.subprocess.run = fake_run
+            xfce_config_manager.manager.shutil.copytree = flaky_copytree
+            try:
+                result = mgr._safe_apply_xfce_config(source)
+            finally:
+                xfce_config_manager.manager.subprocess.run = original_run
+                xfce_config_manager.manager.shutil.copytree = original_copytree
+
+            self.assertFalse(result)
+            self.assertFalse(target_themes.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

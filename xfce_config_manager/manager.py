@@ -85,13 +85,15 @@ class XFCEConfigManager:
             if not (asset_source.exists() and asset_source.is_dir()):
                 continue
 
+            existed_before = system_path.exists() and system_path.is_dir()
             backup_dest = None
-            if system_path.exists() and system_path.is_dir():
+            if existed_before:
                 backup_dest = temp_backup_dir / stored_name
                 shutil.copytree(system_path, backup_dest)
             backed_up_assets[stored_name] = {
                 "backup": backup_dest,
                 "dest": system_path,
+                "existed_before": existed_before,
             }
 
             system_path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,12 +106,15 @@ class XFCEConfigManager:
         for stored_name, info in backed_up_assets.items():
             backup_path = info["backup"]
             dest_path = info["dest"]
+            existed_before = info.get("existed_before", backup_path is not None)
             try:
                 if backup_path and backup_path.exists():
                     if dest_path.exists():
                         shutil.rmtree(dest_path)
                     dest_path.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(backup_path, dest_path)
+                elif not existed_before and dest_path.exists():
+                    shutil.rmtree(dest_path)
             except Exception as e:
                 errors.append(f"{stored_name}: {e}")
         return errors
