@@ -20,6 +20,7 @@ class XFCEConfigManager:
         self.gtk_css_path = Path.home() / ".config" / "gtk-3.0" / "gtk.css"
         self.user_asset_dirs = [
             ("themes", Path.home() / ".themes"),
+            ("local_share_themes", Path.home() / ".local" / "share" / "themes"),
             ("icons", Path.home() / ".icons"),
             ("local_share_icons", Path.home() / ".local" / "share" / "icons"),
             ("local_share_fonts", Path.home() / ".local" / "share" / "fonts"),
@@ -676,6 +677,33 @@ class XFCEConfigManager:
             lines.append("- (directorio `~/.themes` no encontrado)")
         lines.append("")
 
+        local_share_themes_dir = self._asset_dir("local_share_themes")
+        lines.append("## Temas GTK en `~/.local/share/themes` (resumen)")
+        lines.append("")
+        lines.extend(self._format_bullet_list(self._summarize_directory_entries(local_share_themes_dir)))
+        lines.append("")
+        if local_share_themes_dir.exists() and local_share_themes_dir.is_dir():
+            try:
+                local_theme_dirs = sorted([p for p in local_share_themes_dir.iterdir() if p.is_dir()], key=lambda p: p.name.lower())
+            except Exception:
+                local_theme_dirs = []
+            if local_theme_dirs:
+                lines.append("### Detalle (temas en `~/.local/share/themes`)")
+                lines.append("")
+                for theme in local_theme_dirs:
+                    source = self._detect_dir_source(theme)
+                    lines.append(f"- **{theme.name}**")
+                    lines.append("  - Qué es: tema GTK/ventanas (carpeta en `~/.local/share/themes`).")
+                    if source:
+                        lines.append(f"  - Fuente detectada: {source['source']}")
+                        lines.append(f"  - Cómo instalar: {source['install']}")
+                        lines.append("  - Config a aplicar: Apariencia > Estilo (`Net/ThemeName`) y/o Gestor de ventanas > Tema (`/general/theme` en xfwm4).")
+                    else:
+                        lines.append("  - Cómo instalar: copiar la carpeta del tema a `~/.local/share/themes/` (o `~/.themes/`).")
+                        lines.append("  - Fuente: (no detectada automáticamente)")
+                        lines.append("  - Config a aplicar: Apariencia > Estilo (`Net/ThemeName`) y/o Gestor de ventanas > Tema (`/general/theme` en xfwm4).")
+                lines.append("")
+
         icons_dir = self._asset_dir("icons")
         lines.append("## Temas de iconos instalados (`~/.icons`)")
         lines.append("")
@@ -765,7 +793,7 @@ class XFCEConfigManager:
 
         lines.append("## Cómo aplicar")
         lines.append("")
-        lines.append("1. Instalar/copiar los assets necesarios (temas en `~/.themes`, iconos en `~/.icons` o `~/.local/share/icons`, fuentes en `~/.local/share/fonts`).")
+        lines.append("1. Instalar/copiar los assets necesarios (temas en `~/.themes` o `~/.local/share/themes`, iconos en `~/.icons` o `~/.local/share/icons`, fuentes en `~/.local/share/fonts`).")
         lines.append("2. Si instalaste fuentes nuevas, ejecutar `fc-cache -fv`.")
         lines.append("3. Aplicar la configuración de XFCE con este script (opciones de restauración) o manualmente en Configuración de XFCE:")
         lines.append("   - Apariencia > Estilo (tema GTK)")
