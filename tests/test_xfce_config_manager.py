@@ -94,7 +94,8 @@ class SafeApplyConfigTests(unittest.TestCase):
             original_run = xfce_config_manager.manager.subprocess.run
             xfce_config_manager.manager.subprocess.run = fake_run
             try:
-                result = mgr._safe_apply_xfce_config(source)
+                with mock.patch("xfce_config_manager.manager.subprocess.Popen"):
+                    result = mgr._safe_apply_xfce_config(source)
             finally:
                 xfce_config_manager.manager.subprocess.run = original_run
 
@@ -234,7 +235,8 @@ class RestoreUserAssetsTests(unittest.TestCase):
             original_run = xfce_config_manager.manager.subprocess.run
             xfce_config_manager.manager.subprocess.run = fake_run
             try:
-                result = mgr._safe_apply_xfce_config(source)
+                with mock.patch("xfce_config_manager.manager.subprocess.Popen"):
+                    result = mgr._safe_apply_xfce_config(source)
             finally:
                 xfce_config_manager.manager.subprocess.run = original_run
 
@@ -296,24 +298,28 @@ class RestoreUserAssetsTests(unittest.TestCase):
             def fake_run(cmd, *args, **kwargs):
                 return subprocess.CompletedProcess(cmd, 1)
 
-            real_copytree = xfce_config_manager.manager.shutil.copytree
+            real_copy2 = xfce_config_manager.manager.shutil.copy2
 
-            def flaky_copytree(src, dst, *args, **kwargs):
-                if Path(dst) == target_themes and kwargs.get("dirs_exist_ok"):
-                    Path(dst).mkdir(parents=True, exist_ok=True)
-                    (Path(dst) / "partial.txt").write_text("partial", encoding="utf-8")
+            def flaky_copy2(src, dst, *args, **kwargs):
+                dst_path = Path(dst)
+                if ".tmp-" in dst_path.name and "index.theme" in dst_path.name:
+                    (target_themes / "MyTheme").mkdir(parents=True, exist_ok=True)
+                    (target_themes / "MyTheme" / "partial.txt").write_text(
+                        "partial", encoding="utf-8"
+                    )
                     raise OSError("simulated copy failure")
-                return real_copytree(src, dst, *args, **kwargs)
+                return real_copy2(src, dst, *args, **kwargs)
 
             original_run = xfce_config_manager.manager.subprocess.run
-            original_copytree = xfce_config_manager.manager.shutil.copytree
+            original_copy2 = xfce_config_manager.manager.shutil.copy2
             xfce_config_manager.manager.subprocess.run = fake_run
-            xfce_config_manager.manager.shutil.copytree = flaky_copytree
+            xfce_config_manager.manager.shutil.copy2 = flaky_copy2
             try:
-                result = mgr._safe_apply_xfce_config(source)
+                with mock.patch("xfce_config_manager.manager.subprocess.Popen"):
+                    result = mgr._safe_apply_xfce_config(source)
             finally:
                 xfce_config_manager.manager.subprocess.run = original_run
-                xfce_config_manager.manager.shutil.copytree = original_copytree
+                xfce_config_manager.manager.shutil.copy2 = original_copy2
 
             self.assertFalse(result)
             self.assertFalse(target_themes.exists())
@@ -472,6 +478,83 @@ class AssetsGuideTests(unittest.TestCase):
             self.assertIn("Estado: no existe", content)
             self.assertIn("(directorio `~/.themes` no encontrado)", content)
             self.assertIn("No se detectó una fuente conocida automáticamente", content)
+
+
+class AssetMergeTests(unittest.TestCase):
+    def test_merges_readonly_files_and_skips_git_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            source = tmp_path / "source"
+            dest = tmp_path / "dest"
+            (source / "MyTheme" / ".git").mkdir(parents=True)
+            (source / "MyTheme" / "read-only.pack").write_text("new", encoding="utf-8")
+            (source / "MyTheme" / ".git" / "HEAD").write_text("new-git", encoding="utf-8")
+            (dest / "MyTheme").mkdir(parents=True)
+            ro_file = dest / "MyTheme" / "read-only.pack"
+            ro_file.write_text("old", encoding="utf-8")
+            ro_file.chmod(0o444)
+            (dest / "MyTheme" / ".git").mkdir()
+            (dest / "MyTheme" / ".git" / "HEAD").write_text("old-git", encoding="utf-8")
+
+            xfce_config_manager.XFCEConfigManager._merge_asset_dir(source, dest)
+
+            self.assertEqual(ro_file.read_text(encoding="utf-8"), "new")
+            self.assertEqual(
+                (dest / "MyTheme" / ".git" / "HEAD").read_text(encoding="utf-8"),
+                "old-git",
+            )
+
+
+class WindowManagerReloadTests(unittest.TestCase):
+    def test_reload_uses_configured_wm_and_falls_back_when_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            xfce = tmp_path / "xfce4"
+            channel_dir = xfce / "xfconf" / "xfce-perchannel-xml"
+            channel_dir.mkdir(parents=True)
+            custom_wm = tmp_path / "xfwm4-custom"
+            custom_wm.write_text("binary", encoding="utf-8")
+            custom_wm.chmod(0o755)
+            (channel_dir / "xfce4-session.xml").write_text(
+                '<channel name="xfce4-session" version="1.0">'
+                '  <property name="sessions" type="empty">'
+                '    <property name="Failsafe" type="empty">'
+                '      <property name="Client0_Command" type="array">'
+                f'        <value type="string" value="{custom_wm}"/>'
+                "      </property>"
+                "    </property>"
+                "  </property>"
+                "</channel>",
+                encoding="utf-8",
+            )
+
+            mgr = xfce_config_manager.XFCEConfigManager()
+            mgr.xfce_config_path = xfce
+
+            self.assertEqual(mgr._configured_wm_command(), str(custom_wm))
+
+            with mock.patch("xfce_config_manager.manager.subprocess.run"), mock.patch(
+                "xfce_config_manager.manager.subprocess.Popen"
+            ) as fake_popen:
+                mgr._reload_xfce_components()
+                wm_calls = [
+                    call.args[0]
+                    for call in fake_popen.call_args_list
+                    if call.args[0][1:] == ["--replace"] and "xfsettingsd" not in call.args[0][0]
+                ]
+                self.assertEqual(wm_calls, [[str(custom_wm), "--replace"]])
+
+                # Si el binario configurado desaparece, se usa xfwm4 del sistema.
+                custom_wm.unlink()
+                fake_popen.reset_mock()
+                mgr._reload_xfce_components()
+                wm_calls = [
+                    call.args[0]
+                    for call in fake_popen.call_args_list
+                    if call.args[0][1:] == ["--replace"] and "xfsettingsd" not in call.args[0][0]
+                ]
+                self.assertEqual(len(wm_calls), 1)
+                self.assertEqual(wm_calls[0][0], "xfwm4")
 
 
 if __name__ == "__main__":

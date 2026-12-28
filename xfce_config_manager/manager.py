@@ -2,6 +2,7 @@
 Core logic for XFCE Configuration Manager.
 """
 
+import errno
 import getpass
 import os
 import platform
@@ -73,13 +74,125 @@ class XFCEConfigManager:
         if preserve:
             return
         if temp_path.exists():
-            shutil.rmtree(temp_path, ignore_errors=True)
+            self._rmtree_robust(temp_path, ignore_errors=True)
+
+    def _rmtree_robust(self, path, retries=5, delay=0.2, ignore_errors=False):
+        """Elimina un árbol con reintentos ante carreras (ENOTEMPTY/EBUSY)."""
+        path = Path(path)
+        for attempt in range(retries):
+            try:
+                if not path.exists():
+                    return True
+                shutil.rmtree(path)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError as e:
+                if e.errno in (errno.ENOTEMPTY, errno.EBUSY) and attempt < retries - 1:
+                    time.sleep(delay * (attempt + 1))
+                    continue
+                if ignore_errors:
+                    shutil.rmtree(path, ignore_errors=True)
+                    return not path.exists()
+                raise
+        if ignore_errors and path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+        return not path.exists()
+
+    def _unique_path(self, parent, prefix):
+        """Genera una ruta única dentro de parent."""
+        parent = Path(parent)
+        base = f"{prefix}{os.getpid()}-{int(time.time() * 1000)}"
+        candidate = parent / base
+        counter = 0
+        while candidate.exists():
+            counter += 1
+            candidate = parent / f"{base}-{counter}"
+        return candidate
+
+    def _replace_dir_by_swap(self, dest_dir, source_dir, label="directorio"):
+        """Reemplaza dest_dir por source_dir usando staging+renames (seguro en sesión activa).
+
+        Evita borrar la ruta viva con rmtree (que falla si XFCE recrea archivos dentro).
+        """
+        dest_dir = Path(dest_dir)
+        source_dir = Path(source_dir)
+        parent = dest_dir.parent
+        parent.mkdir(parents=True, exist_ok=True)
+
+        staging = self._unique_path(parent, f".{dest_dir.name}.staging-")
+        old_dir = self._unique_path(parent, f".{dest_dir.name}.old-")
+
+        shutil.copytree(source_dir, staging)
+        try:
+            # Asegurar que xfconfd no reaparezca en la ventana crítica.
+            self._stop_xfconfd()
+
+            for attempt in range(5):
+                try:
+                    if dest_dir.exists():
+                        # Si algo recreó un directorio en la ruta viva entre intentos,
+                        # lo apartamos también.
+                        if old_dir.exists():
+                            self._rmtree_robust(old_dir, ignore_errors=True)
+                            old_dir = self._unique_path(parent, f".{dest_dir.name}.old-")
+                        os.replace(str(dest_dir), str(old_dir))
+                    else:
+                        old_dir = None
+
+                    try:
+                        os.replace(str(staging), str(dest_dir))
+                    except OSError:
+                        # Revertir si el movimiento del staging falló.
+                        if old_dir and Path(old_dir).exists() and not dest_dir.exists():
+                            os.replace(str(old_dir), str(dest_dir))
+                        raise
+                    break
+                except OSError as e:
+                    if e.errno in (errno.ENOTEMPTY, errno.EBUSY, errno.EACCES) and attempt < 4:
+                        # Alguien pudo recrear dest_dir en la ventana; limpiamos y reintentamos.
+                        self._stop_xfconfd()
+                        if dest_dir.exists():
+                            self._rmtree_robust(dest_dir, retries=3, delay=0.15, ignore_errors=True)
+                        time.sleep(0.1 * (attempt + 1))
+                        continue
+                    raise
+            else:
+                raise OSError(f"No se pudo reemplazar {label}: {dest_dir}")
+
+        finally:
+            # Limpiar staging si quedó (fallo antes del swap final).
+            if staging.exists():
+                self._rmtree_robust(staging, ignore_errors=True)
+
+        # Borrar la config vieja fuera de ruta (best-effort; ya no es la ruta viva).
+        if old_dir and Path(old_dir).exists():
+            self._rmtree_robust(Path(old_dir), ignore_errors=True)
 
     def _copy_user_assets_to_target(self, target_path):
         """Copia directorios de assets del usuario al destino si existen."""
         for stored_name, system_path in self.user_asset_dirs:
             if system_path.exists() and system_path.is_dir():
                 shutil.copytree(system_path, target_path / stored_name)
+
+    @staticmethod
+    def _merge_asset_dir(source_dir, dest_dir):
+        """Mergea archivos de assets sin copiar .git y sobrescribiendo archivos de solo lectura."""
+        for root, dirs, files in os.walk(source_dir):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            target_dir = dest_dir / Path(root).relative_to(source_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for name in files:
+                src_file = Path(root) / name
+                dst_file = target_dir / name
+                tmp_file = target_dir / f".{name}.tmp-{os.getpid()}"
+                try:
+                    shutil.copy2(src_file, tmp_file)
+                    # os.replace permite sobrescribir destinos 0444 si el directorio es escribible.
+                    os.replace(str(tmp_file), str(dst_file))
+                finally:
+                    if tmp_file.exists():
+                        tmp_file.unlink()
 
     def _restore_user_assets_from_source(self, source_path, temp_backup_dir, backed_up_assets):
         """Restaura assets del usuario (merge/copy-over) con respaldo para rollback."""
@@ -100,7 +213,7 @@ class XFCEConfigManager:
             }
 
             system_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(asset_source, system_path, dirs_exist_ok=True)
+            self._merge_asset_dir(asset_source, system_path)
             print(f"📦 Asset restaurado (merge): {stored_name}")
 
     def _rollback_user_assets(self, backed_up_assets):
@@ -172,6 +285,75 @@ class XFCEConfigManager:
             except FileNotFoundError:
                 return
 
+    def _configured_wm_command(self):
+        """Lee el gestor de ventanas configurado en xfce4-session.xml."""
+        session_xml = (
+            self.xfce_config_path
+            / "xfconf"
+            / "xfce-perchannel-xml"
+            / "xfce4-session.xml"
+        )
+        if session_xml.is_file():
+            try:
+                root = ET.parse(session_xml).getroot()
+                for prop in root.iter("property"):
+                    if (
+                        prop.attrib.get("name") == "Client0_Command"
+                        and prop.attrib.get("type") == "array"
+                    ):
+                        values = [
+                            value.attrib.get("value")
+                            for value in prop.findall("value")
+                            if value.attrib.get("type") == "string"
+                            and value.attrib.get("value")
+                        ]
+                        if values:
+                            return values[0]
+            except Exception:
+                pass
+        return "xfwm4"
+
+    @staticmethod
+    def _is_executable(command):
+        candidate = Path(command)
+        if candidate.is_absolute():
+            return candidate.is_file() and os.access(candidate, os.X_OK)
+        return shutil.which(command) is not None
+
+    def _reload_xfce_components(self):
+        """Recarga componentes XFCE para aplicar cambios en la sesión actual."""
+        # El panel se reinicia para reflejar la nueva configuración.
+        subprocess.run(["xfce4-panel", "-r"], stderr=subprocess.DEVNULL, check=False)
+        # Recargar escritorio si está disponible.
+        if shutil.which("xfdesktop"):
+            subprocess.run(["xfdesktop", "--reload"], stderr=subprocess.DEVNULL, check=False)
+        # Reaplicar settings (tema, fuentes, xsettings) en la sesión viva.
+        if shutil.which("xfsettingsd"):
+            try:
+                subprocess.Popen(
+                    ["xfsettingsd", "--replace"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except Exception:
+                pass
+        # Reiniciar el WM indicado por la configuración restaurada (o xfwm4 por defecto)
+        # para aplicar xfwm4.xml y el binario configurado sin cerrar sesión.
+        wm_cmd = self._configured_wm_command()
+        if not self._is_executable(wm_cmd):
+            wm_cmd = "xfwm4"
+        if self._is_executable(wm_cmd):
+            try:
+                subprocess.Popen(
+                    [wm_cmd, "--replace"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except Exception:
+                pass
+
     def _safe_apply_xfce_config(self, source_path):
         """Aplica la configuración deteniendo xfconfd y con respaldo temporal para rollback"""
         source_path = Path(source_path)
@@ -202,12 +384,8 @@ class XFCEConfigManager:
                 backed_up_gtk = temp_backup_dir / "gtk.css"
                 shutil.copy2(self.gtk_css_path, backed_up_gtk)
 
-            # Eliminar configuración actual en disco
-            if self.xfce_config_path.exists():
-                shutil.rmtree(self.xfce_config_path)
-
-            # Copiar nueva configuración xfce4
-            shutil.copytree(source_xfce, self.xfce_config_path)
+            # Reemplazar xfce4 con staging + renames (evita borrar la ruta viva)
+            self._replace_dir_by_swap(self.xfce_config_path, source_xfce, label="xfce4")
 
             # Restablecer archivo gtk.css si está presente en la configuración seleccionada
             if source_gtk.exists():
@@ -220,21 +398,21 @@ class XFCEConfigManager:
 
             print("✅ Configuración restaurada a tu usuario.")
 
-            # Reiniciar panel para aplicar al instante
-            subprocess.run(["xfce4-panel", "-r"], stderr=subprocess.DEVNULL, check=False)
-            print("🔄 Panel de XFCE reiniciado.")
+            # Recargar componentes XFCE para aplicar al instante en la sesión actual
+            self._reload_xfce_components()
+            print("🔄 Panel y componentes de XFCE recargados.")
             return True
 
         except Exception as e:
             print(f"❌ Error al aplicar configuración: {e}")
             rollback_errors = []
 
-            # Intentar rollback de xfce4
+            # Intentar rollback de xfce4 usando el mismo esquema de swap robusto
             try:
                 if backed_up_xfce and backed_up_xfce.exists():
-                    if self.xfce_config_path.exists():
-                        shutil.rmtree(self.xfce_config_path)
-                    shutil.copytree(backed_up_xfce, self.xfce_config_path)
+                    self._replace_dir_by_swap(
+                        self.xfce_config_path, backed_up_xfce, label="xfce4 (rollback)"
+                    )
                 elif backed_up_xfce is None:
                     # No había configuración previa respaldada; no hay nada que restaurar.
                     pass
